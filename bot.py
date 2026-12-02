@@ -24,13 +24,29 @@ from telegram.ext import (
 load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 
-# إعدادات قابلة للتعديل من Railway Variables
+# ================== الإعدادات القابلة للتعديل ==================
 VIDEO_BITRATE = os.getenv("VIDEO_BITRATE", "2500k")
 AUDIO_BITRATE = os.getenv("AUDIO_BITRATE", "128k")
 FFMPEG_PRESET = os.getenv("FFMPEG_PRESET", "veryfast")
 RETRY_DELAY = max(3, int(os.getenv("RETRY_DELAY", "8")))
 LOGO_WIDTH = max(40, int(os.getenv("LOGO_WIDTH", "150")))
 MAX_SOURCES = max(1, int(os.getenv("MAX_SOURCES", "10")))
+
+# 🎙️ فلتر صوت رقيق (نبرة ناعمة، تخفيض الباس، رفع الوضوح)
+VOICE_FILTERS = os.getenv(
+    "VOICE_FILTERS",
+    "highpass=f=120,"
+    "equalizer=f=300:t=q:w=1:g=-3,"
+    "equalizer=f=3000:t=q:w=1:g=3,"
+    "equalizer=f=8000:t=q:w=1:g=2,"
+    "treble=g=3:f=6000,"
+    "volume=0.95"
+)
+
+# 🔁 إعدادات إعادة محاولة البِت تلقائيًا
+BITRATE_STEP = max(100, int(os.getenv("BITRATE_STEP", "300")))          # kbps
+MIN_VIDEO_BITRATE = max(500, int(os.getenv("MIN_VIDEO_BITRATE", "800")))  # kbps
+MAX_BITRATE_RETRIES = max(1, int(os.getenv("MAX_BITRATE_RETRIES", "5")))
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -50,7 +66,12 @@ ALLOWED_SCHEMES = {
 }
 STATIC_FILE_EXTENSIONS = {"mp4", "mkv", "mov", "webm", "avi"}
 
+# 🎨 ألوان الأزرار (خريفية)
+BTN_COLOR_CONFIRM = os.getenv("BTN_COLOR_CONFIRM", "green")   # أخضر خريفي
+BTN_COLOR_CANCEL = os.getenv("BTN_COLOR_CANCEL", "red")
 
+
+# ================== دوال مساعدة ==================
 def is_valid_url(url: str) -> bool:
     try:
         parsed = urlparse(url.strip())
@@ -88,10 +109,53 @@ def cleanup_temp_file(path: str | None) -> None:
             logger.warning("Could not remove temporary file: %s", path)
 
 
-def build_ffmpeg_command(source: str, target: str, logo_path: str | None) -> list[str]:
+def _parse_kbps(value: str) -> int:
+    v = value.strip().lower()
+    if v.endswith("k"):
+        return int(float(v[:-1]))
+    if v.endswith("m"):
+        return int(float(v[:-1]) * 1000)
+    return int(float(v))
+
+
+def _format_kbps(kbps: int) -> str:
+    return f"{max(kbps, MIN_VIDEO_BITRATE)}k"
+
+
+def lower_bitrate(current: str) -> str:
+    """يخفض البِت خطوة واحدة حتى الحد الأدنى."""
+    kbps = _parse_kbps(current) - BITRATE_STEP
+    return _format_kbps(kbps)
+
+
+def is_bitrate_error(log_path: str) -> bool:
+    """يفحص سجل FFmpeg للبحث عن أخطاء متعلقة بالبِت أو الشبكة."""
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+            tail = f.readlines()[-100:]
+        text = "".join(tail).lower()
+        keywords = (
+            "bitrate", "bit rate", "bandwidth", "too high",
+            "invalid argument", "broken pipe", "connection reset",
+            "rtmp", "network is unreachable", "i/o error",
+            "cannot open connection", "failed to connect",
+        )
+        return any(k in text for k in keywords)
+    except Exception:
+        return False
+
+
+# ================== أوامر FFmpeg ==================
+def build_ffmpeg_command(
+    source: str,
+    target: str,
+    logo_path: str | None,
+    video_bitrate: str | None = None,
+) -> list[str]:
+    vbitrate = video_bitrate or VIDEO_BITRATE
     cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "warning"]
 
-    # خيارات إعادة الاتصال لمصادر HTTP/HTTPS مثل HLS وDASH وTS عبر HTTP
+    # خيارات إعادة الاتصال لمصادر HTTP/HTTPS
     if urlparse(source).scheme.lower() in {"http", "https"}:
         cmd += [
             "-rw_timeout", "15000000",
@@ -100,7 +164,7 @@ def build_ffmpeg_command(source: str, target: str, logo_path: str | None) -> lis
             "-reconnect_delay_max", "10",
         ]
 
-    # الملفات المسجلة تُقرأ بسرعة الوقت الحقيقي؛ البث الحي لا يحتاج -re
+    # الملفات المسجلة تُقرأ بسرعة الوقت الحقيقي
     ext = Path(urlparse(source).path).suffix.lower().lstrip(".")
     if ext in STATIC_FILE_EXTENSIONS:
         cmd += ["-re"]
@@ -108,7 +172,7 @@ def build_ffmpeg_command(source: str, target: str, logo_path: str | None) -> lis
     cmd += ["-i", source]
 
     if logo_path:
-        # الشعار في أعلى يمين الصورة، بعرض ثابت مع الحفاظ على النسبة
+        # الشعار في أعلى يمين الصورة
         cmd += ["-loop", "1", "-framerate", "25", "-i", logo_path]
         cmd += [
             "-filter_complex",
@@ -123,11 +187,13 @@ def build_ffmpeg_command(source: str, target: str, logo_path: str | None) -> lis
         "-c:v", "libx264",
         "-preset", FFMPEG_PRESET,
         "-tune", "zerolatency",
-        "-b:v", VIDEO_BITRATE,
-        "-maxrate", VIDEO_BITRATE,
+        "-b:v", vbitrate,
+        "-maxrate", vbitrate,
         "-bufsize", "5000k",
         "-pix_fmt", "yuv420p",
         "-g", "50",
+        # 🎙️ فلتر الصوت الرقيق
+        "-af", VOICE_FILTERS,
         "-c:a", "aac",
         "-b:a", AUDIO_BITRATE,
         "-ar", "44100",
@@ -139,10 +205,19 @@ def build_ffmpeg_command(source: str, target: str, logo_path: str | None) -> lis
     return cmd
 
 
-def start_ffmpeg(source: str, target: str, logo_path: str | None, log_path: str):
-    cmd = build_ffmpeg_command(source, target, logo_path)
+def start_ffmpeg(
+    source: str,
+    target: str,
+    logo_path: str | None,
+    log_path: str,
+    video_bitrate: str | None = None,
+):
+    cmd = build_ffmpeg_command(source, target, logo_path, video_bitrate)
     with open(log_path, "a", encoding="utf-8", errors="replace") as log_file:
-        log_file.write(f"\n\n===== {datetime.now().isoformat()} | SOURCE: {source} =====\n")
+        log_file.write(
+            f"\n\n===== {datetime.now().isoformat()} | "
+            f"SOURCE: {source} | BITRATE: {video_bitrate or VIDEO_BITRATE} =====\n"
+        )
         log_file.flush()
         proc = subprocess.Popen(
             cmd,
@@ -160,6 +235,7 @@ async def notify(context: ContextTypes.DEFAULT_TYPE, chat_id: int, message: str)
         logger.exception("Could not send Telegram notification")
 
 
+# ================== الأوامر ==================
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "🎥 بوت البث المباشر إلى Facebook\n\n"
@@ -167,7 +243,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/stop - إيقاف البث\n"
         "/status - حالة البث\n"
         "/cancel - إلغاء الإعداد الحالي\n\n"
-        "يمكنك إدخال عدة روابط احتياطية، رابطاً في كل سطر، وإرسال شعار اختياري."
+        "يمكنك إدخال عدة روابط احتياطية، رابطاً في كل سطر، وإرسال شعار اختياري.\n"
+        "🎙️ الصوت يُحسَّن تلقائيًا لنبرة رقيقة.\n"
+        "🔁 البِت يُخفَّض تلقائيًا إذا فشل الاتصال."
     )
 
 
@@ -205,7 +283,9 @@ async def receive_key(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def receive_sources(update: Update, context: ContextTypes.DEFAULT_TYPE):
     sources, invalid = parse_sources(update.message.text or "")
     if not sources:
-        await update.message.reply_text("❌ لم أجد رابطاً صالحاً. أرسل رابطاً يبدأ ببروتوكول مدعوم مثل https:// أو rtmp://.")
+        await update.message.reply_text(
+            "❌ لم أجد رابطاً صالحاً. أرسل رابطاً يبدأ ببروتوكول مدعوم مثل https:// أو rtmp://."
+        )
         return WAIT_SOURCES
 
     context.user_data["sources"] = sources
@@ -240,7 +320,9 @@ async def receive_logo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return CONFIRM
     except Exception:
         logger.exception("Logo download failed")
-        await message.reply_text("❌ تعذر تحميل الشعار. حاول إرسال صورة أخرى أو استخدم /skip_logo.")
+        await message.reply_text(
+            "❌ تعذر تحميل الشعار. حاول إرسال صورة أخرى أو استخدم /skip_logo."
+        )
         return WAIT_LOGO
 
 
@@ -259,8 +341,16 @@ async def show_confirmation(message, context: ContextTypes.DEFAULT_TYPE):
         source_lines.append(f"{index}. {detect_format(source)} — {source[:85]}")
 
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ تأكيد وبدء البث", callback_data="start_stream")],
-        [InlineKeyboardButton("❌ إلغاء", callback_data="cancel_stream")],
+        [InlineKeyboardButton(
+            "✅ تأكيد وبدء البث",
+            callback_data="start_stream",
+            color=BTN_COLOR_CONFIRM,   # 🎨 أخضر خريفي
+        )],
+        [InlineKeyboardButton(
+            "❌ إلغاء",
+            callback_data="cancel_stream",
+            color=BTN_COLOR_CANCEL,
+        )],
     ])
     await message.reply_text(
         "📋 تأكيد إعداد البث\n\n"
@@ -310,12 +400,15 @@ async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "target": target,
         "log": log_path,
         "chat_id": query.message.chat_id,
+        "video_bitrate": VIDEO_BITRATE,      # 🆕 البِت الحالي
+        "bitrate_retries": 0,                 # 🆕 عدد مرات خفض البِت
     }
     active_streams[user_id] = data
 
     await query.edit_message_text(
         "🚀 تم استلام الإعدادات. بدأت محاولة تشغيل البث.\n"
-        "سأراقب FFmpeg وأعيد المحاولة أو أبدّل المصدر تلقائياً عند الفشل.\n\n"
+        "سأراقب FFmpeg وأعيد المحاولة أو أبدّل المصدر تلقائياً عند الفشل.\n"
+        "🔁 سأخفض البِت تلقائياً إذا واجهت أخطاء اتصال.\n\n"
         "استخدم /status لمعرفة الحالة أو /stop للإيقاف."
     )
     data["watch_task"] = asyncio.create_task(_watch_stream(user_id, data, context))
@@ -335,9 +428,18 @@ async def _watch_stream(user_id: int, data: dict, context: ContextTypes.DEFAULT_
             attempt = data["attempts"]
 
             try:
-                proc = start_ffmpeg(source, data["target"], data["logo_path"], data["log"])
+                proc = start_ffmpeg(
+                    source,
+                    data["target"],
+                    data["logo_path"],
+                    data["log"],
+                    data["video_bitrate"],
+                )
                 data["proc"] = proc
-                logger.info("Started FFmpeg for user %s, source %s, attempt %s", user_id, index + 1, attempt)
+                logger.info(
+                    "Started FFmpeg for user %s, source %s, attempt %s, bitrate %s",
+                    user_id, index + 1, attempt, data["video_bitrate"],
+                )
                 return_code = await asyncio.to_thread(proc.wait)
             except FileNotFoundError:
                 await notify(context, data["chat_id"], "❌ لم يتم العثور على FFmpeg. تحقق من إعداد Railway.")
@@ -345,21 +447,40 @@ async def _watch_stream(user_id: int, data: dict, context: ContextTypes.DEFAULT_
             except Exception as exc:
                 logger.exception("FFmpeg launch/wait error")
                 return_code = -1
-                await notify(context, data["chat_id"], f"⚠️ تعذر تشغيل المصدر رقم {index + 1}: {str(exc)[:180]}")
+                await notify(
+                    context, data["chat_id"],
+                    f"⚠️ تعذر تشغيل المصدر رقم {index + 1}: {str(exc)[:180]}",
+                )
 
             data["proc"] = None
             if data["stop_event"].is_set():
                 break
 
             logger.warning("FFmpeg stopped for user %s with code %s", user_id, return_code)
+
+            # 🔁 إعادة محاولة البِت تلقائيًا
+            if return_code != 0 and is_bitrate_error(data["log"]):
+                if data["bitrate_retries"] < MAX_BITRATE_RETRIES:
+                    old_br = data["video_bitrate"]
+                    new_br = lower_bitrate(old_br)
+                    if new_br != old_br:
+                        data["video_bitrate"] = new_br
+                        data["bitrate_retries"] += 1
+                        await notify(
+                            context, data["chat_id"],
+                            f"📉 تم رصد خطأ في البِت. خفضت الجودة تلقائيًا من "
+                            f"{old_br} إلى {new_br} وأعيد المحاولة "
+                            f"({data['bitrate_retries']}/{MAX_BITRATE_RETRIES})."
+                        )
+                        await asyncio.sleep(RETRY_DELAY)
+                        continue
+
             next_index = (index + 1) % len(sources)
             data["source_index"] = next_index
             next_label = f"المصدر {next_index + 1} من {len(sources)}"
-            # لا نرسل رسالة مع كل فشل حتى لا يمتلئ تيليغرام بالتنبيهات.
             if time.monotonic() - last_notice >= 60:
                 await notify(
-                    context,
-                    data["chat_id"],
+                    context, data["chat_id"],
                     f"⚠️ توقف المصدر الحالي (رمز الخروج: {return_code}).\n"
                     f"🔄 سأحاول {next_label} بعد {RETRY_DELAY} ثوانٍ، مع استمرار إعادة المحاولة تلقائياً."
                 )
@@ -435,6 +556,8 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"⏱ المدة منذ البدء: {mins}د {secs}ث\n"
         f"🔁 عدد المحاولات: {data.get('attempts', 0)}\n"
         f"📚 المصدر الحالي: {source_number}/{len(data['sources'])}\n"
+        f"🎚 البِت الحالي: {data.get('video_bitrate', VIDEO_BITRATE)}\n"
+        f"📉 مرات خفض البِت: {data.get('bitrate_retries', 0)}/{MAX_BITRATE_RETRIES}\n"
         f"🔗 الرابط: {source[:180]}\n"
         f"🖼️ الشعار: {'مفعّل' if data.get('logo_path') else 'غير مفعّل'}"
     )
